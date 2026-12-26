@@ -26,6 +26,7 @@ struct DocumentDetailView: View {
     @AppStorage(AppPreferenceKey.confirmBeforeDelete) private var confirmBeforeDelete = true
     @AppStorage(AppPreferenceKey.defaultExportQuality) private var defaultExportQuality = DocumentExportQuality.high.rawValue
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.requestReview) private var requestReview
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var library: DocumentLibrary
@@ -68,12 +69,29 @@ struct DocumentDetailView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            content
+            if #available(iOS 26.0, *) {
+                NavigationStack {
+                    content
+                        .navigationTitle(currentDocument.title)
+                        .navigationSubtitle(createdDate)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar { viewerToolbar }
+                        .toolbarVisibility(showsControls ? .visible : .hidden, for: .navigationBar)
+                        .appBottomBar {
+                            if showsControls {
+                                floatingBottomBar
+                                    .transition(.opacity)
+                            }
+                        }
+                }
+            } else {
+                content
 
-            controlsOverlay
-                .opacity(showsControls ? 1 : 0)
-                .allowsHitTesting(showsControls)
-                .accessibilityHidden(!showsControls)
+                controlsOverlay
+                    .opacity(showsControls ? 1 : 0)
+                    .allowsHitTesting(showsControls)
+                    .accessibilityHidden(!showsControls)
+            }
 
             if isDeleting {
                 deletingOverlay
@@ -211,6 +229,82 @@ struct DocumentDetailView: View {
         .ignoresSafeArea()
     }
 
+    @available(iOS 26.0, *)
+    @ToolbarContentBuilder
+    private var viewerToolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button(role: .close) { dismiss() }
+                .accessibilityLabel("Close document")
+                .accessibilityIdentifier("document-viewer-close")
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu("More document actions", systemImage: "ellipsis") {
+                documentActions
+            }
+            .disabled(isDeleting || isPreparingShare || isRenaming)
+            .accessibilityIdentifier("document-viewer-more")
+        }
+    }
+
+    /// Not a system bottom bar: that one keeps text small at accessibility sizes, and with only text in it
+    /// assistive technology cannot reach its buttons.
+    @available(iOS 26.0, *)
+    private var floatingBottomBar: some View {
+        let count = pageIndicator
+            .padding(.horizontal, 18)
+            .frame(minHeight: 48)
+            .glassEffect(.regular, in: .capsule)
+        let share = shareButton
+            .buttonStyle(.glassProminent)
+            .controlSize(.large)
+
+        let stacked = VStack(spacing: 12) {
+            count
+            share
+        }
+        .frame(maxWidth: .infinity)
+
+        return GlassEffectContainer(spacing: 12) {
+            if dynamicTypeSize.isAccessibilitySize {
+                stacked
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 16) {
+                        count.fixedSize()
+                        Spacer(minLength: 8)
+                        share.fixedSize()
+                    }
+
+                    stacked
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+    }
+
+    @ViewBuilder
+    private var documentActions: some View {
+        Button(action: startRename) {
+            Label("Rename", systemImage: "pencil")
+        }
+
+        Button(role: .destructive) {
+            if confirmBeforeDelete {
+                isShowingDeleteConfirmation = true
+            } else {
+                deleteDocument()
+            }
+        } label: {
+            Label("Delete Document", systemImage: "trash")
+        }
+    }
+
+    private var createdDate: String {
+        currentDocument.createdAt.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    /// The viewer's bars before iOS 26.
     private var controlsOverlay: some View {
         ZStack {
             VStack(spacing: 0) {
@@ -272,7 +366,7 @@ struct DocumentDetailView: View {
                     .foregroundStyle(.white)
                     .lineLimit(1)
 
-                Text(currentDocument.createdAt.formatted(date: .abbreviated, time: .omitted))
+                Text(createdDate)
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.72))
                     .lineLimit(1)
@@ -280,19 +374,7 @@ struct DocumentDetailView: View {
             .frame(maxWidth: .infinity)
 
             Menu {
-                Button(action: startRename) {
-                    Label("Rename", systemImage: "pencil")
-                }
-
-                Button(role: .destructive) {
-                    if confirmBeforeDelete {
-                        isShowingDeleteConfirmation = true
-                    } else {
-                        deleteDocument()
-                    }
-                } label: {
-                    Label("Delete Document", systemImage: "trash")
-                }
+                documentActions
             } label: {
                 if isRenaming {
                     ProgressView()
@@ -317,12 +399,14 @@ struct DocumentDetailView: View {
                     .fixedSize()
                 Spacer(minLength: 8)
                 shareButton
+                    .viewerShareButtonStyle()
                     .fixedSize()
             }
 
             VStack(spacing: 12) {
                 pageIndicator
                 shareButton
+                    .viewerShareButtonStyle()
             }
             .frame(maxWidth: .infinity)
         }
@@ -343,8 +427,8 @@ struct DocumentDetailView: View {
              ? (isLoadingPreview ? "Loading pages…" : "Preview unavailable")
              : "Page \(currentPageNumber) of \(max(pageCount, currentDocument.pageCount))")
             .font(.subheadline.weight(.medium))
-            .foregroundStyle(.white.opacity(0.85))
             .monospacedDigit()
+            .contentTransition(.numericText())
             .accessibilityIdentifier("document-viewer-page-count")
     }
 
@@ -356,9 +440,9 @@ struct DocumentDetailView: View {
             } else {
                 Label("Share PDF", systemImage: "square.and.arrow.up")
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
             }
         }
-        .viewerShareButtonStyle()
         .disabled(renderedPages.isEmpty || isDeleting || isRenaming || isPreparingShare)
         .accessibilityLabel(isPreparingShare ? "Preparing PDF" : "Share PDF")
         .accessibilityIdentifier("document-viewer-share")
@@ -787,36 +871,19 @@ struct DocumentDetailView: View {
 }
 
 private extension View {
-    @ViewBuilder
     func viewerChromeButtonStyle() -> some View {
-        if #available(iOS 26.0, *) {
-            buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .controlSize(.large)
-                .tint(.white)
-                .frame(minWidth: 44, minHeight: 44)
-        } else {
-            buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .tint(.white)
-                .frame(minWidth: 44, minHeight: 44)
-        }
+        buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.large)
+            .tint(.white)
+            .frame(minWidth: 44, minHeight: 44)
     }
 
-    @ViewBuilder
     func viewerShareButtonStyle() -> some View {
-        if #available(iOS 26.0, *) {
-            buttonStyle(.glassProminent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .tint(.accentColor)
-        } else {
-            buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .tint(.accentColor)
-        }
+        buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.large)
+            .tint(.accentColor)
     }
 }
 

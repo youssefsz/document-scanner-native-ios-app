@@ -13,6 +13,13 @@ enum DocumentCardLayout {
     static let thumbnailHeight: CGFloat = 210
     static let detailsHeight: CGFloat = 46
     static let totalCardHeight: CGFloat = 292
+
+    /// Two columns on iPhone, more where there is room, and one when the text is very large.
+    static func columns(for dynamicTypeSize: DynamicTypeSize, spacing: CGFloat = 16) -> [GridItem] {
+        dynamicTypeSize.isAccessibilitySize
+            ? [GridItem(.flexible(), alignment: .top)]
+            : [GridItem(.adaptive(minimum: 158), spacing: spacing, alignment: .top)]
+    }
 }
 
 struct DocumentCard: View {
@@ -58,10 +65,10 @@ struct DocumentCard: View {
                 .fontWidth(.condensed)
                 .foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, minHeight: DocumentCardLayout.detailsHeight, maxHeight: DocumentCardLayout.detailsHeight, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: DocumentCardLayout.detailsHeight, alignment: .topLeading)
         }
         .padding(12)
-        .frame(maxWidth: .infinity, minHeight: DocumentCardLayout.totalCardHeight, maxHeight: DocumentCardLayout.totalCardHeight, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: DocumentCardLayout.totalCardHeight, alignment: .topLeading)
         .background(
             cardBackground
         )
@@ -70,7 +77,6 @@ struct DocumentCard: View {
         .clipShape(RoundedRectangle(cornerRadius: DocumentCardLayout.cardCornerRadius, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: DocumentCardLayout.cardCornerRadius, style: .continuous))
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .scaleEffect(cardScale)
     }
 
     private var cardBackground: some View {
@@ -92,11 +98,9 @@ struct DocumentCard: View {
     @ViewBuilder
     private var selectionBadge: some View {
         if isSelectionMode {
-            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                .font(.system(size: 24, weight: .semibold))
-                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.85))
-                .padding(14)
-                .transition(.scale.combined(with: .opacity))
+            DocumentSelectionBadge(isSelected: isSelected)
+                .padding(18)
+                .transition(.opacity)
         }
     }
 
@@ -107,16 +111,33 @@ struct DocumentCard: View {
 
         return isSelectionMode ? Color(uiColor: .separator).opacity(0.3) : Color(uiColor: .separator).opacity(0.22)
     }
+}
 
-    private var cardScale: CGFloat {
-        guard isSelectionMode else { return 1 }
-        return isSelected ? 1 : 0.985
+/// The round mark on a page, readable over light and dark scans.
+struct DocumentSelectionBadge: View {
+    let isSelected: Bool
+
+    var body: some View {
+        ZStack {
+            if isSelected {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 26, weight: .semibold))
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, Color.accentColor)
+            } else {
+                Circle().fill(.black.opacity(0.16))
+            }
+            Circle().strokeBorder(.white, lineWidth: 2)
+        }
+        .frame(width: 27, height: 27)
+        .shadow(color: .black.opacity(0.22), radius: 2, y: 0.5)
+        .accessibilityHidden(true)
     }
-
 }
 
 struct DocumentThumbnail: View {
     let url: URL
+    var cornerRadius = DocumentCardLayout.thumbnailCornerRadius
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var phase: ThumbnailPhase = .loading
@@ -146,7 +167,7 @@ struct DocumentThumbnail: View {
                     Image(uiImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
-                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
                         .clipped()
                         .transition(reduceMotion ? .identity : .opacity)
                 } else if phase.isUnavailable {
@@ -197,7 +218,16 @@ struct DocumentThumbnail: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
-        .clipShape(RoundedRectangle(cornerRadius: DocumentCardLayout.thumbnailCornerRadius, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+    }
+}
+
+extension View {
+    /// Tap to open, hold to select. The hold has to come first: attached after the tap, it waits for the
+    /// tap to give up and fires at about 0.75 seconds, whatever its minimum duration.
+    func onDocumentPress(tap: @escaping () -> Void, hold: @escaping () -> Void) -> some View {
+        onLongPressGesture(minimumDuration: 0.35, perform: hold)
+            .onTapGesture(perform: tap)
     }
 }
 

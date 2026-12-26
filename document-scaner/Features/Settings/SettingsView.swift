@@ -75,6 +75,7 @@ struct SettingsView: View {
             Section("Secure Folders") {
                 NavigationLink {
                     VaultRecoveryView()
+                        .pageNavigationBar("Vault Transfer & Backup", backTitle: "Settings")
                 } label: {
                     Label("Vault Transfer & Backup", systemImage: "lock.shield")
                 }
@@ -88,6 +89,7 @@ struct SettingsView: View {
 
                 NavigationLink {
                     OCRLanguageSelectionView(selectedLanguageCodes: $selectedOCRLanguageCodes)
+                        .pageNavigationBar("OCR Languages", backTitle: "Settings")
                 } label: {
                     LabeledContent("Preferred Languages", value: ocrLanguageSummary)
                 }
@@ -118,6 +120,7 @@ struct SettingsView: View {
 
                 NavigationLink("About This App") {
                     AboutAppView()
+                        .pageNavigationBar("About", backTitle: "Settings")
                 }
 
                 if let appStoreReviewURL = AppMetadata.appStoreReviewURL {
@@ -145,6 +148,7 @@ struct SettingsView: View {
 
                 NavigationLink("Privacy Policy") {
                     LegalDocumentView(document: .privacy)
+                        .pageNavigationBar("Privacy Policy", backTitle: "Settings")
                 }
 
                 Link(destination: AppMetadata.standardEULAURL) {
@@ -177,8 +181,6 @@ struct SettingsView: View {
                 .listRowBackground(Color.clear)
             }
         }
-        .navigationTitle("Settings")
-        .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             selectedOCRLanguageCodes = OCRPreferences.storedPreferredLanguageCodes()
         }

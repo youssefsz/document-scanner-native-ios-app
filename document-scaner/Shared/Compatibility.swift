@@ -78,6 +78,7 @@ extension View {
     func appSecondaryCircularButtonStyle() -> some View {
         if #available(iOS 26.0, *) {
             buttonStyle(.glass)
+                .buttonBorderShape(.circle)
         } else {
             buttonStyle(AppSecondaryCircularButtonStyle())
         }
@@ -106,34 +107,80 @@ extension View {
         }
     }
 
+    /// The full-width button at the bottom of a sheet.
     @ViewBuilder
-    func appTopScrollEdgeEffect(isScrolled: Bool) -> some View {
+    func appLargeProminentButtonStyle() -> some View {
         if #available(iOS 26.0, *) {
-            scrollEdgeEffectStyle(.soft, for: .top)
+            buttonStyle(.glassProminent)
+                .controlSize(.large)
         } else {
-            overlay(alignment: .top) {
-                LegacyTopScrollEdgeEffect()
-                    .opacity(isScrolled ? 1 : 0)
-                    .animation(.easeOut(duration: 0.18), value: isScrolled)
-            }
+            buttonStyle(.borderedProminent)
+                .controlSize(.large)
+        }
+    }
+
+    /// A small message that floats over content.
+    @ViewBuilder
+    func appFloatingSurface(cornerRadius: CGFloat) -> some View {
+        if #available(iOS 26.0, *) {
+            glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+        } else {
+            background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
+        }
+    }
+
+    /// Tints a half-height sheet's glass, so its text stays readable over a white page. What is behind still shows softly.
+    /// Has no visible effect at full height or before iOS 26, where sheets are solid.
+    func appSheetGlassTint() -> some View {
+        background {
+            Color(.systemGroupedBackground)
+                .opacity(0.8)
+                .ignoresSafeArea()
+        }
+    }
+
+    /// Controls that float at the bottom while content scrolls underneath.
+    @ViewBuilder
+    func appBottomBar<Bar: View>(@ViewBuilder _ bar: () -> Bar) -> some View {
+        if #available(iOS 26.0, *) {
+            safeAreaBar(edge: .bottom, spacing: 0, content: bar)
+                // Without this, the bar's scroll blur flashes behind the buttons each time search closes.
+                .scrollEdgeEffectHidden(true, for: .bottom)
+        } else {
+            safeAreaInset(edge: .bottom, spacing: 0, content: bar)
+        }
+    }
+
+    @ViewBuilder
+    func appListSectionSpacing(_ spacing: CGFloat) -> some View {
+        if #available(iOS 17.0, *) {
+            listSectionSpacing(spacing)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func appScrollContentTopMargin(_ length: CGFloat) -> some View {
+        if #available(iOS 17.0, *) {
+            contentMargins(.top, length, for: .scrollContent)
+        } else {
+            self
         }
     }
 }
 
-private struct LegacyTopScrollEdgeEffect: View {
+/// The system close button, or Cancel where the system has none.
+struct AppCloseButton: View {
+    let action: () -> Void
+
     var body: some View {
-        Rectangle()
-            .fill(.ultraThinMaterial)
-            .frame(height: 28)
-            .mask {
-                LinearGradient(
-                    colors: [.black, .black.opacity(0.45), .clear],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        if #available(iOS 26.0, *) {
+            Button(role: .close, action: action)
+        } else {
+            Button("Cancel", action: action)
+        }
     }
 }
 

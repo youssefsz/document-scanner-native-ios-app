@@ -686,12 +686,6 @@ final class DocumentLibrary: ObservableObject {
         await store.ensureSearchablePDFIfNeeded(for: document)
     }
 
-    func commonFolderID(for ids: Set<UUID>) -> UUID?? {
-        let locations = Set(allDocuments.filter { ids.contains($0.id) }.map(\.folderID))
-        guard locations.count == 1 else { return nil }
-        return locations.first
-    }
-
     func folderNameValidationMessage(_ name: String, excluding id: UUID? = nil) -> String? {
         do {
             let value = try LibraryTextNormalizer.validatedFolderName(name)

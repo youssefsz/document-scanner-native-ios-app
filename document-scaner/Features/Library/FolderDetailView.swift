@@ -19,6 +19,7 @@ struct FolderDetailView: View {
     @State private var query = ""
     @State private var debouncedQuery = ""
     @State private var isLoading = true
+    @State private var hasLoadedOnce = false
     @State private var errorMessage: String?
     @State private var selectedDocument: ScannedDocument?
     @Namespace private var documentHeroNamespace
@@ -29,7 +30,8 @@ struct FolderDetailView: View {
     @State private var reloadToken = UUID()
     @State private var selectedDocumentIDs: Set<UUID> = []
     @State private var isSelectionMode = false
-    @State private var showsMove = false
+    @State private var moveRequest: MoveRequest?
+    @State private var moveConfirmation: MoveConfirmation?
     @State private var showsDocumentDeletion = false
     @State private var isDeletingDocuments = false
     @State private var showsAddDocuments = false
@@ -52,7 +54,10 @@ struct FolderDetailView: View {
                 .ignoresSafeArea()
 
             ScrollView {
-                if documents.isEmpty, isFolderSearchPending {
+                if !hasLoadedOnce, documents.isEmpty, errorMessage == nil {
+                    // Opening a folder takes a moment at most. A loading label would only flash during the push.
+                    Color.clear.frame(height: 1)
+                } else if documents.isEmpty, isFolderSearchPending {
                     ProgressView(folderSearchLoadingTitle)
                         .padding(.top, 100)
                 } else if let errorMessage {
@@ -68,13 +73,13 @@ struct FolderDetailView: View {
                     .padding(.horizontal, 24)
                     .padding(.top, 80)
                 } else {
-                    LazyVGrid(columns: folderColumns, spacing: 16) {
+                    LazyVGrid(columns: DocumentCardLayout.columns(for: dynamicTypeSize), spacing: 16) {
                         ForEach(documents) { document in
                             LibraryDocumentTile(
                                 document: document,
                                 cardWidth: nil,
                                 isSelectionMode: isSelectionMode,
-                                isSelected: selectedDocumentIDs.contains(document.id),
+                                isSelected: isSelectionMode && selectedDocumentIDs.contains(document.id),
                                 onTap: { handleTap(document) },
                                 onLongPress: { beginSelection(document) }
                             )
@@ -86,64 +91,32 @@ struct FolderDetailView: View {
                         }
                     }
                     .padding(16)
-                    .padding(.bottom, 120)
+                    .padding(.bottom, 8)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(folderSearchAnimation, value: documents.map(\.id))
-        .animation(folderSearchAnimation, value: isFolderSearchPending)
-        .navigationTitle(isSelectionMode ? "\(selectedDocumentIDs.count) Selected" : displayName)
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: "Search document titles")
+        .moveConfirmation($moveConfirmation, library: library)
+        .animation(hasLoadedOnce ? folderSearchAnimation : nil, value: documents.map(\.id))
+        .animation(hasLoadedOnce ? folderSearchAnimation : nil, value: isFolderSearchPending)
+        .pageNavigationBar(
+            displayName,
+            backTitle: library.selectedSection.rawValue,
+            menu: folderMenu,
+            selection: isSelectionMode ? barSelection : nil
+        )
+        .pageSearch(text: $query, prompt: "Search document titles", isHidden: isSelectionMode)
+        .onAppear(perform: showKnownDocuments)
         .toolbar {
             if isSelectionMode {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Cancel") { endSelection() }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(selectedDocumentIDs.count == documents.count ? "Deselect All" : "Select All") {
-                        if selectedDocumentIDs.count == documents.count {
-                            endSelection()
-                        } else {
-                            selectedDocumentIDs = Set(documents.map(\.id))
-                        }
-                    }
-                }
-            } else {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Menu {
-                        Button("Scan into Folder", systemImage: "document.viewfinder") {
-                            openScanner()
-                        }
-                        Button("Import Photos", systemImage: "photo.on.rectangle") {
-                            isPhotoImporterPresented = true
-                        }
-                        Button("Add Existing Documents", systemImage: "doc.badge.plus") {
-                            showsAddDocuments = true
-                        }
-                        Divider()
-                        Button("Rename", systemImage: "pencil") { showsRename = true }
-                        Button("Delete Folder", systemImage: "trash", role: .destructive) { showsDelete = true }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-                    .accessibilityLabel("Folder Actions")
-                }
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if isSelectionMode {
-                LibrarySelectionBar(
-                    selectionCount: selectedDocumentIDs.count,
-                    isDeleting: isDeletingDocuments,
-                    isMoving: library.activeOperations.contains(.movingDocuments),
-                    moveAction: { showsMove = true },
-                    deleteAction: { showsDocumentDeletion = true }
+                SelectionActionBar(
+                    isDisabled: selectedDocumentIDs.isEmpty || isDeletingDocuments || library.activeOperations.contains(.movingDocuments),
+                    move: {
+                        moveRequest = MoveRequest(documents: library.allDocuments.filter { selectedDocumentIDs.contains($0.id) })
+                    },
+                    delete: { showsDocumentDeletion = true }
                 )
-                .padding(.horizontal, 20)
-                .padding(.bottom, 24)
             }
         }
         .overlay {
@@ -222,16 +195,13 @@ struct FolderDetailView: View {
                 onAdd: addExistingDocuments
             )
         }
-        .sheet(isPresented: $showsMove) {
-            FolderPickerSheet(
-                folders: library.allFolders.map(\.folder),
-                commonFolderID: folder.id,
-                hasCommonFolder: true,
-                isMoving: library.activeOperations.contains(.movingDocuments),
-                onCreateFolder: { name in
-                    await library.createFolder(name: name) ? nil : library.consumeActiveErrorMessage()
-                },
-                onMove: moveSelection
+        .sheet(item: $moveRequest) { request in
+            MoveDocumentsSheet(
+                documents: request.documents,
+                folders: library.allFolders,
+                validateName: { library.folderNameValidationMessage($0) },
+                createFolder: { await library.createFolderForMove(name: $0) },
+                move: { await moveDocuments(request, to: $0) }
             )
             .proPaywallHost(store: proStore)
         }
@@ -267,9 +237,27 @@ struct FolderDetailView: View {
         }
     }
 
-    private var folderColumns: [GridItem] {
-        let count = dynamicTypeSize.isAccessibilitySize ? 1 : 2
-        return Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top), count: count)
+    private var barSelection: BarSelection {
+        BarSelection(
+            title: "\(selectedDocumentIDs.count) Selected",
+            allSelected: selectedDocumentIDs.count == documents.count,
+            toggleAll: toggleSelectAll,
+            close: endSelection
+        )
+    }
+
+    private var folderMenu: PageMenu {
+        PageMenu(accessibilityLabel: "Folder Actions", groups: [
+            [
+                .init(title: "Scan into Folder", systemImage: "document.viewfinder") { openScanner() },
+                .init(title: "Import Photos", systemImage: "photo.on.rectangle") { isPhotoImporterPresented = true },
+                .init(title: "Add Existing Documents", systemImage: "doc.badge.plus") { showsAddDocuments = true }
+            ],
+            [
+                .init(title: "Rename", systemImage: "pencil") { showsRename = true },
+                .init(title: "Delete Folder", systemImage: "trash", isDestructive: true) { showsDelete = true }
+            ]
+        ])
     }
 
     private var isFolderSearchPending: Bool {
@@ -303,6 +291,15 @@ struct FolderDetailView: View {
         }
     }
 
+    /// The library already holds these documents, so the page is complete from the first frame of the push.
+    private func showKnownDocuments() {
+        guard !hasLoadedOnce else { return }
+        let known = library.allDocuments.filter { $0.folderID == folder.id }
+        guard !known.isEmpty else { return }
+        documents = known
+        isLoading = false
+    }
+
     private func loadDocuments(query submittedQuery: String) async {
         isLoading = documents.isEmpty
         do {
@@ -317,6 +314,7 @@ struct FolderDetailView: View {
             errorMessage = error.localizedDescription
         }
         isLoading = false
+        hasLoadedOnce = true
     }
 
     private func deleteFolder(_ mode: FolderDeletionMode) {
@@ -418,20 +416,29 @@ struct FolderDetailView: View {
         Haptics.selectionChanged()
     }
 
+    private func toggleSelectAll() {
+        if selectedDocumentIDs.count == documents.count {
+            endSelection()
+        } else {
+            selectedDocumentIDs = Set(documents.map(\.id))
+        }
+    }
+
     private func endSelection() {
         selectedDocumentIDs.removeAll()
         isSelectionMode = false
     }
 
-    private func moveSelection(to destination: UUID?) {
-        let identifiers = selectedDocumentIDs
-        Task {
-            if await library.moveDocuments(ids: identifiers, to: destination) {
-                showsMove = false
-                endSelection()
-                reloadToken = UUID()
-            }
+    private func moveDocuments(_ request: MoveRequest, to folderID: UUID?) async -> MoveOutcome {
+        let outcome = await library.moveReportingOutcome(ids: request.ids, to: folderID)
+        if case .moved = outcome {
+            moveRequest = nil
+            moveConfirmation = MoveConfirmation(documents: request.documents, destination: library.folder(id: folderID))
+            endSelection()
+            reloadToken = UUID()
+            Haptics.success()
         }
+        return outcome
     }
 
     private func deleteSelection() {
