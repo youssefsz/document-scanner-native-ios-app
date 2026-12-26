@@ -7,6 +7,11 @@
 import SwiftUI
 import UIKit
 
+enum LibraryRoute: Hashable {
+    case folder(DocumentFolder)
+    case settings
+}
+
 struct LibraryView: View {
     var vaultUnlockRequest: DocumentFolder? = nil
 
@@ -25,15 +30,15 @@ struct LibraryView: View {
     @State private var isSavingPendingScan = false
     @State private var isDeletingSelection = false
     @State private var isNamingPendingScan = false
-    @State private var isContentScrolled = false
     @State private var isSelectionMode = false
     @State private var isShowingDeleteConfirmation = false
-    @State private var isShowingMoveSheet = false
+    @State private var moveRequest: MoveRequest?
+    @State private var moveConfirmation: MoveConfirmation?
     @State private var isShowingNewFolderSheet = false
     @State private var folderBeingRenamed: DocumentFolder?
     @State private var folderPendingDeletion: FolderSummary?
     @State private var folderSecurityChange: FolderSecurityChangeRequest?
-    @State private var folderNavigationPath: [DocumentFolder] = []
+    @State private var path: [LibraryRoute] = []
     @State private var openingSecureFolder: (folderID: UUID, attempt: UUID)?
     @State private var recoveryFolderID: UUID?
     @State private var pendingSecureFolderNavigation: DocumentFolder?
@@ -50,99 +55,11 @@ struct LibraryView: View {
     private let horizontalPadding: CGFloat = 16
 
     var body: some View {
-        NavigationStack(path: $folderNavigationPath) {
-            GeometryReader { proxy in
-                let usesSingleColumn = proxy.size.width < 350 || dynamicTypeSize.isAccessibilitySize
-                let columnCount: CGFloat = usesSingleColumn ? 1 : 2
-                let availableWidth = proxy.size.width - (horizontalPadding * 2) - (gridSpacing * (columnCount - 1))
-                let cardWidth = max(1, floor(availableWidth / columnCount))
-                let columns = Array(repeating: GridItem(.flexible(), spacing: gridSpacing, alignment: .top), count: Int(columnCount))
-
-                ScrollView {
-                    VStack(spacing: 0) {
-                        LibraryScrollPositionReader()
-                        rootContent(cardWidth: cardWidth, columns: columns)
-                    }
-                }
-                .coordinateSpace(name: LibraryScrollCoordinateSpace.name)
-                .onPreferenceChange(LibraryScrollOffsetPreferenceKey.self) { offset in
-                    isContentScrolled = offset < -1
-                }
-                .appGroupedScreenBackground()
-                .navigationTitle(library.selectedSection.rawValue)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbarBackground(.hidden, for: .navigationBar)
-                .toolbar {
-                    ToolbarItem(placement: .principal) {
-                        toolbarPrincipal
-                    }
-
-                    if isSelectionMode {
-                        ToolbarItem(placement: .navigationBarLeading) {
-                            Button("Cancel") {
-                                endSelectionMode()
-                            }
-                        }
-
-                        ToolbarItem(placement: .navigationBarTrailing) {
-                            Button(allDisplayedSelected ? "Deselect All" : "Select All") {
-                                toggleSelectAll()
-                            }
-                            .disabled(displayedDocuments.isEmpty || isDeletingSelection)
-                        }
-                    } else {
-                        if library.selectedSection == .folders, library.mutationsEnabled {
-                            ToolbarItem(placement: .navigationBarLeading) {
-                                Button {
-                                    isShowingNewFolderSheet = true
-                                } label: {
-                                    Image(systemName: "folder.badge.plus")
-                                }
-                                .accessibilityLabel("New Folder")
-                            }
-                        }
-
-                        ToolbarItem(placement: .navigationBarTrailing) {
-                            NavigationLink {
-                                SettingsView()
-                            } label: {
-                                Image(systemName: "gearshape")
-                            }
-                            .accessibilityLabel("Settings")
-                        }
-                    }
-                }
-                .appTopScrollEdgeEffect(isScrolled: isContentScrolled)
-                .overlay(alignment: .bottom) {
-                    bottomAccessory
-                }
-                .overlay {
-                    if let photoImportProgress {
-                        PhotoImportProgressOverlay(progress: photoImportProgress)
-                    } else if isDeletingSelection || isDeletingFolder {
-                        deletionOverlay
-                    }
-                }
-                .librarySearchable(enabled: library.mutationsEnabled, text: activeSearchText, prompt: searchPrompt)
-                .navigationDestination(for: DocumentFolder.self) { folder in
-                    SecureFolderGate(
-                        folder: folder,
-                        initialAccess: folder.isSecure
-                            ? library.activeSecureFolderAccess(for: folder.id)
-                            : nil,
-                        needsRecovery: recoveryFolderID == folder.id
-                    )
-                        .environmentObject(library)
-                }
-            }
+        NavigationStack(path: $path) {
+            rootScreen
+                .overlay { progressOverlay }
+                .navigationDestination(for: LibraryRoute.self) { destination($0) }
         }
-        .animation(selectionAnimation, value: isSelectionMode)
-        .animation(selectionAnimation, value: selectedDocumentIDs)
-        .animation(bottomAccessoryAnimation, value: library.selectedSection)
-        .animation(searchResultsAnimation, value: library.documents.map(\.id))
-        .animation(searchResultsAnimation, value: library.folders.map(\.id))
-        .animation(searchResultsAnimation, value: library.isDocumentSearchPending)
-        .animation(searchResultsAnimation, value: library.isFolderSearchPending)
         .task {
             library.updateSortOrder(rawValue: documentSortOrder)
             await library.loadIfNeeded()
@@ -241,16 +158,13 @@ struct LibraryView: View {
                 }
             )
         }
-        .sheet(isPresented: $isShowingMoveSheet) {
-            FolderPickerSheet(
-                folders: library.allFolders.map(\.folder),
-                commonFolderID: commonSelectionFolderID,
-                hasCommonFolder: hasCommonSelectionFolder,
-                isMoving: library.activeOperations.contains(.movingDocuments),
-                onCreateFolder: { name in
-                    await library.createFolder(name: name) ? nil : library.consumeActiveErrorMessage()
-                },
-                onMove: moveSelectedDocuments
+        .sheet(item: $moveRequest) { request in
+            MoveDocumentsSheet(
+                documents: request.documents,
+                folders: library.allFolders,
+                validateName: { library.folderNameValidationMessage($0) },
+                createFolder: { await library.createFolderForMove(name: $0) },
+                move: { await moveDocuments(request, to: $0) }
             )
             .proPaywallHost(store: proStore)
         }
@@ -298,17 +212,23 @@ struct LibraryView: View {
         }
     }
 
+    private var gridColumns: [GridItem] {
+        DocumentCardLayout.columns(for: dynamicTypeSize, spacing: gridSpacing)
+    }
+
     @ViewBuilder
-    private func rootContent(cardWidth: CGFloat, columns: [GridItem]) -> some View {
+    private var rootContent: some View {
         switch library.loadState {
         case .initialLoading:
-            LibraryLoadingSkeletonView(cardWidth: cardWidth, spacing: gridSpacing)
+            LazyVGrid(columns: gridColumns, spacing: gridSpacing) {
+                ForEach(0..<6, id: \.self) { _ in DocumentCardSkeleton() }
+            }
+            .padding(.horizontal, horizontalPadding)
+            .padding(.top, 12)
         case .migrating:
             VStack(spacing: 18) {
-                ProgressView()
-                    .controlSize(.large)
-                Text("Upgrading Your Library…")
-                    .font(.title3.weight(.semibold))
+                ProgressView().controlSize(.large)
+                Text("Upgrading Your Library…").font(.title3.weight(.semibold))
                 Text("Your existing documents are being prepared. PDFs and previews will not be removed or changed.")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -318,27 +238,28 @@ struct LibraryView: View {
             .padding(.horizontal, 32)
             .padding(.top, 100)
         case .migrationFailed(let message):
-            migrationFailureContent(message: message, columns: columns)
+            migrationFailureContent(message: message, columns: gridColumns)
         case .failed(let message):
-            recoverableState(
-                title: "Library Unavailable",
-                systemImage: "exclamationmark.triangle",
-                message: message,
-                retry: { Task { await library.reload() } }
-            )
+            recoverableState(title: "Library Unavailable", systemImage: "exclamationmark.triangle", message: message) {
+                Task { await library.reload() }
+            }
         case .loaded, .empty:
             if library.selectedSection == .library {
-                documentRootContent(columns: columns)
+                documentRootContent(columns: gridColumns)
             } else {
-                if let folder = library.secureFolderForTransferReminder,
-                   library.folderSearchQuery.isEmpty, folderNavigationPath.isEmpty {
-                    VaultTransferReminderRow { openFolder(folder) }
-                        .disabled(authenticatingFolderID != nil)
-                        .padding(.horizontal, horizontalPadding)
-                        .padding(.top, 12)
-                }
-                folderRootContent(columns: columns)
+                transferReminder
+                folderRootContent(columns: gridColumns)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var transferReminder: some View {
+        if let folder = library.secureFolderForTransferReminder, library.folderSearchQuery.isEmpty, path.isEmpty {
+            VaultTransferReminderRow { openFolder(folder) }
+                .disabled(authenticatingFolderID != nil)
+                .padding(.horizontal, horizontalPadding)
+                .padding(.top, 12)
         }
     }
 
@@ -368,7 +289,7 @@ struct LibraryView: View {
                         document: document,
                         cardWidth: nil,
                         isSelectionMode: isSelectionMode,
-                        isSelected: selectedDocumentIDs.contains(document.id),
+                        isSelected: isSelectionMode && selectedDocumentIDs.contains(document.id),
                         onTap: { handlePrimaryAction(for: document) },
                         onLongPress: { handleLongPress(on: document) }
                     )
@@ -380,8 +301,8 @@ struct LibraryView: View {
                 }
             }
             .padding(.horizontal, horizontalPadding)
-            .padding(.top, 20)
-            .padding(.bottom, 140)
+            .padding(.top, 12)
+            .padding(.bottom, 24)
             .transition(.opacity)
         }
     }
@@ -465,52 +386,55 @@ struct LibraryView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("folder-card-\(summary.id.uuidString)")
                     .disabled(authenticatingFolderID != nil)
-                    .contextMenu {
-                        Button {
-                            folderBeingRenamed = summary.folder
-                        } label: {
-                            Label("Rename", systemImage: "pencil")
-                        }
-                        Button {
-                            let request = FolderSecurityChangeRequest(
-                                folder: summary.folder,
-                                documentCount: summary.documentCount,
-                                target: summary.folder.isSecure ? .standard : .secure
-                            )
-                            if summary.folder.isSecure {
-                                folderSecurityChange = request
-                            } else {
-                                requestProFeature(.secureFolder) {
-                                    folderSecurityChange = request
-                                }
-                            }
-                        } label: {
-                            Label(
-                                summary.folder.isSecure ? "Remove Security" : "Make Secure",
-                                systemImage: summary.folder.isSecure ? "lock.open" : "lock.fill"
-                            )
-                        }
-                        Button(role: .destructive) {
-                            folderPendingDeletion = summary
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                    }
+                    .contextMenu { folderMenu(for: summary) }
                     .accessibilityAction(named: "Rename") { folderBeingRenamed = summary.folder }
                     .accessibilityAction(named: "Delete") { folderPendingDeletion = summary }
                 }
             }
             .padding(.horizontal, horizontalPadding)
-            .padding(.top, 20)
-            .padding(.bottom, 140)
+            .padding(.top, 12)
+            .padding(.bottom, 24)
             .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private func folderMenu(for summary: FolderSummary) -> some View {
+        Button {
+            folderBeingRenamed = summary.folder
+        } label: {
+            Label("Rename", systemImage: "pencil")
+        }
+        Button {
+            let request = FolderSecurityChangeRequest(
+                folder: summary.folder,
+                documentCount: summary.documentCount,
+                target: summary.folder.isSecure ? .standard : .secure
+            )
+            if summary.folder.isSecure {
+                folderSecurityChange = request
+            } else {
+                requestProFeature(.secureFolder) {
+                    folderSecurityChange = request
+                }
+            }
+        } label: {
+            Label(
+                summary.folder.isSecure ? "Remove Security" : "Make Secure",
+                systemImage: summary.folder.isSecure ? "lock.open" : "lock.fill"
+            )
+        }
+        Button(role: .destructive) {
+            folderPendingDeletion = summary
+        } label: {
+            Label("Delete", systemImage: "trash")
         }
     }
 
     private func openFolder(_ folder: DocumentFolder) {
         guard authenticatingFolderID == nil else { return }
         guard folder.isSecure else {
-            folderNavigationPath.append(folder)
+            path.append(.folder(folder))
             return
         }
 
@@ -563,7 +487,7 @@ struct LibraryView: View {
         guard recoveryFolderID == folder.id || library.activeSecureFolderAccess(for: folder.id)?.isValid == true else {
             return
         }
-        folderNavigationPath.append(folder)
+        path.append(.folder(folder))
     }
 
     private func searchLoadingState(title: String) -> some View {
@@ -591,25 +515,166 @@ struct LibraryView: View {
     }
 
     @ViewBuilder
-    private var toolbarPrincipal: some View {
+    private func destination(_ route: LibraryRoute) -> some View {
+        switch route {
+        case .folder(let folder):
+            SecureFolderGate(
+                folder: folder,
+                initialAccess: folder.isSecure ? library.activeSecureFolderAccess(for: folder.id) : nil,
+                needsRecovery: recoveryFolderID == folder.id
+            )
+            .environmentObject(library)
+        case .settings:
+            SettingsView()
+                .pageNavigationBar("Settings", backTitle: library.selectedSection.rawValue)
+        }
+    }
+
+    @ViewBuilder
+    private var progressOverlay: some View {
+        if let photoImportProgress {
+            PhotoImportProgressOverlay(progress: photoImportProgress)
+        } else if isDeletingSelection || isDeletingFolder {
+            deletionOverlay
+        }
+    }
+
+    // MARK: - Root screen
+
+    /// With Liquid Glass the page owns its bars, so the section switch and search travel with the page.
+    /// Earlier systems keep both in the shared navigation bar.
+    @ViewBuilder
+    private var rootScreen: some View {
+        if #available(iOS 26.0, *) {
+            rootPage
+                .safeAreaBar(edge: .top, spacing: 0) { sectionBar }
+                .pageSearch(
+                    text: activeSearchText,
+                    prompt: searchPrompt,
+                    isEnabled: library.mutationsEnabled,
+                    isHidden: isSelectionMode || isMigrationFailed
+                ) { scanAccessory }
+                .toolbar(.hidden, for: .navigationBar)
+                .swipeBackWithoutSharedBar()
+                .toolbar { selectionBottomBar }
+        } else {
+            rootPage
+                .appBottomBar { SearchAwareScanAccessory { scanAccessory } }
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    systemBarItems
+                    selectionBottomBar
+                }
+                .pageSearch(
+                    text: activeSearchText,
+                    prompt: searchPrompt,
+                    isEnabled: library.mutationsEnabled,
+                    isHidden: isSelectionMode || isMigrationFailed
+                )
+        }
+    }
+
+    private var rootPage: some View {
+        ScrollView {
+            rootContent
+                .animation(searchResultsAnimation, value: contentIdentity)
+                .animation(searchResultsAnimation, value: library.isDocumentSearchPending)
+                .animation(searchResultsAnimation, value: library.isFolderSearchPending)
+        }
+        .appGroupedScreenBackground()
+        .moveConfirmation($moveConfirmation, library: library)
+        .navigationTitle(library.selectedSection.rawValue)
+    }
+
+    @available(iOS 26.0, *)
+    private var sectionBar: some View {
+        PageTopBar { search in
+            SectionNavigationBar(
+                section: $library.selectedSection,
+                isEnabled: library.mutationsEnabled,
+                selection: isSelectionMode ? barSelection : nil,
+                search: search,
+                newFolder: { isShowingNewFolderSheet = true },
+                settings: { path.append(.settings) }
+            )
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var systemBarItems: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            if isSelectionMode {
+                Text(selectionTitle)
+                    .font(.headline)
+                    .lineLimit(1)
+            } else {
+                Picker("Library or Folders", selection: $library.selectedSection) {
+                    ForEach(LibrarySection.allCases) { section in
+                        Text(section.rawValue).tag(section)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 220)
+                .disabled(!library.mutationsEnabled)
+                .accessibilityIdentifier("library-section-picker")
+            }
+        }
+
         if isSelectionMode {
-            Text(selectionTitle)
-                .font(.headline.weight(.semibold))
-                .lineLimit(1)
-        } else if library.mutationsEnabled {
-            Picker("Library Section", selection: $library.selectedSection) {
-                ForEach(LibrarySection.allCases) { section in
-                    Text(section.rawValue).tag(section)
+            SelectionTopBar(selection: barSelection)
+        } else {
+            if library.selectedSection == .folders {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("New Folder", systemImage: "folder.badge.plus") { isShowingNewFolderSheet = true }
+                        .disabled(!library.mutationsEnabled)
                 }
             }
-            .pickerStyle(.segmented)
-            .frame(width: 220)
-            .accessibilityLabel("Library or Folders")
-            .accessibilityIdentifier("library-section-picker")
-        } else {
-            Text("Documents")
-                .font(.headline.weight(.semibold))
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Settings", systemImage: "gearshape") { path.append(.settings) }
+            }
         }
+    }
+
+    private var barSelection: BarSelection {
+        BarSelection(
+            title: selectionTitle,
+            allSelected: allDisplayedSelected,
+            isToggleAllDisabled: displayedDocuments.isEmpty || isDeletingSelection,
+            toggleAll: toggleSelectAll,
+            close: endSelectionMode
+        )
+    }
+
+    @ViewBuilder
+    private var scanAccessory: some View {
+        if library.selectedSection == .library, !isSelectionMode {
+            DocumentCreationBar(
+                isDisabled: isCreationDisabled,
+                importPhotos: openPhotoImporter,
+                scan: openScanner
+            )
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var selectionBottomBar: some ToolbarContent {
+        if isSelectionMode {
+            SelectionActionBar(
+                isDisabled: selectedDocumentIDs.isEmpty || isDeletingSelection
+                    || library.activeOperations.contains(.movingDocuments),
+                move: {
+                    moveRequest = MoveRequest(documents: library.allDocuments.filter { selectedDocumentIDs.contains($0.id) })
+                },
+                delete: { isShowingDeleteConfirmation = true }
+            )
+        }
+    }
+
+    private var contentIdentity: [UUID] { library.documents.map(\.id) + library.folders.map(\.id) }
+
+    private var isMigrationFailed: Bool {
+        if case .migrationFailed = library.loadState { return true }
+        return false
     }
 
     private var activeSearchText: Binding<String> {
@@ -618,6 +683,8 @@ struct LibraryView: View {
                 library.selectedSection == .library ? library.librarySearchQuery : library.folderSearchQuery
             },
             set: { value in
+                // Clearing a search marks the library as loaded, which is wrong before it really is.
+                guard library.mutationsEnabled else { return }
                 if library.selectedSection == .library {
                     library.updateLibrarySearch(value)
                 } else {
@@ -629,78 +696,6 @@ struct LibraryView: View {
 
     private var searchPrompt: String {
         library.selectedSection == .library ? "Search document titles" : "Search folder names"
-    }
-
-    private var emptyState: some View {
-        AppUnavailableStateView(
-            title: "No Documents Yet",
-            systemImage: "doc.viewfinder",
-            description: "Scan paper documents and the app will save them as PDFs in a local library."
-        )
-    }
-
-    private var floatingScanButton: some View {
-        Button {
-            openScanner()
-        } label: {
-            Label("Scan Document", systemImage: "document.viewfinder")
-                .font(.headline)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 16)
-        }
-        .appProminentButtonStyle()
-        .disabled(photoImportProgress != nil || isSavingPendingScan)
-    }
-
-    private var floatingPhotoImportButton: some View {
-        Button {
-            isPhotoImporterPresented = true
-        } label: {
-            Image(systemName: "photo.on.rectangle")
-                .font(.system(size: 21, weight: .semibold))
-                .frame(width: 56, height: 56)
-                .contentShape(Circle())
-        }
-        .appSecondaryCircularButtonStyle()
-        .disabled(photoImportProgress != nil || isSavingPendingScan)
-        .accessibilityLabel("Import Photos")
-        .accessibilityHint("Select one or more photos to create a document")
-    }
-
-    private var floatingCreationAccessory: some View {
-        HStack(spacing: 12) {
-            floatingPhotoImportButton
-            floatingScanButton
-        }
-        .padding(.horizontal, 20)
-        .padding(.bottom, 24)
-        .transition(bottomAccessoryTransition)
-    }
-
-    @ViewBuilder
-    private var bottomAccessory: some View {
-        if library.mutationsEnabled, library.selectedSection == .library {
-            if isSelectionMode {
-                LibrarySelectionBar(
-                    selectionCount: selectedDocumentIDs.count,
-                    isDeleting: isDeletingSelection,
-                    isMoving: library.activeOperations.contains(.movingDocuments),
-                    moveAction: {
-                        isShowingMoveSheet = true
-                    },
-                    deleteAction: {
-                        isShowingDeleteConfirmation = true
-                    }
-                )
-                .padding(.horizontal, 20)
-                .padding(.bottom, 24)
-                .transition(bottomAccessoryTransition)
-            } else {
-                SearchAwareScanAccessory {
-                    floatingCreationAccessory
-                }
-            }
-        }
     }
 
     private var deletionOverlay: some View {
@@ -717,24 +712,15 @@ struct LibraryView: View {
         .transition(.opacity)
     }
 
-    private var commonSelectionFolderID: UUID? {
-        library.commonFolderID(for: selectedDocumentIDs) ?? nil
-    }
-
-    private var hasCommonSelectionFolder: Bool {
-        library.commonFolderID(for: selectedDocumentIDs) != nil
-    }
-
-    private func moveSelectedDocuments(to folderID: UUID?) {
-        let identifiers = selectedDocumentIDs
-        guard !identifiers.isEmpty else { return }
-        Task {
-            if await library.moveDocuments(ids: identifiers, to: folderID) {
-                isShowingMoveSheet = false
-                endSelectionMode()
-                Haptics.success()
-            }
+    private func moveDocuments(_ request: MoveRequest, to folderID: UUID?) async -> MoveOutcome {
+        let outcome = await library.moveReportingOutcome(ids: request.ids, to: folderID)
+        if case .moved = outcome {
+            moveRequest = nil
+            moveConfirmation = MoveConfirmation(documents: request.documents, destination: library.folder(id: folderID))
+            endSelectionMode()
+            Haptics.success()
         }
+        return outcome
     }
 
     private var folderDeletionBinding: Binding<Bool> {
@@ -768,7 +754,19 @@ struct LibraryView: View {
         }
     }
 
+    /// Loading takes a moment at most, so the bar does not flash its disabled look for it.
+    private var isCreationDisabled: Bool {
+        if case .initialLoading = library.loadState { return false }
+        return !library.mutationsEnabled || photoImportProgress != nil || isSavingPendingScan
+    }
+
+    private func openPhotoImporter() {
+        guard library.mutationsEnabled else { return }
+        isPhotoImporterPresented = true
+    }
+
     private func openScanner() {
+        guard library.mutationsEnabled else { return }
         guard DocumentScannerSheet.isSupported else {
             library.activeError = LibraryError(message: "Document scanning requires a physical iPhone or iPad with camera access.")
             return
@@ -844,18 +842,8 @@ struct LibraryView: View {
         .spring(response: 0.32, dampingFraction: 0.84)
     }
 
-    private var bottomAccessoryAnimation: Animation? {
-        accessibilityReduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86)
-    }
-
     private var searchResultsAnimation: Animation? {
         accessibilityReduceMotion ? nil : .easeInOut(duration: 0.2)
-    }
-
-    private var bottomAccessoryTransition: AnyTransition {
-        .move(edge: .bottom)
-            .combined(with: .opacity)
-            .combined(with: .scale(scale: 0.96, anchor: .bottom))
     }
 
     private var selectionTitle: String {

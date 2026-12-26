@@ -59,8 +59,7 @@ struct SecureFolderGate: View {
                     SecureFolderOpeningIndicator()
                         .frame(maxHeight: .infinity, alignment: .top)
                         .appGroupedScreenBackground()
-                        .navigationTitle(folder.name)
-                        .navigationBarTitleDisplayMode(.inline)
+                        .pageNavigationBar(folder.name, backTitle: library.selectedSection.rawValue)
                 case .locked:
                     lockedState
                 }
@@ -98,8 +97,7 @@ struct SecureFolderGate: View {
             }
         }
         .appGroupedScreenBackground()
-        .navigationTitle(folder.name)
-        .navigationBarTitleDisplayMode(.inline)
+        .pageNavigationBar(folder.name, backTitle: library.selectedSection.rawValue)
     }
 
     private var lockedContent: some View {
@@ -201,7 +199,8 @@ private struct SecureFolderDetailView: View {
     @Namespace private var documentHeroNamespace
     @State private var selectedDocumentIDs: Set<UUID> = []
     @State private var isSelectionMode = false
-    @State private var showsMove = false
+    @State private var moveRequest: MoveRequest?
+    @State private var moveConfirmation: MoveConfirmation?
     @State private var showsDelete = false
     @State private var isMoving = false
     @State private var isDeleting = false
@@ -238,11 +237,18 @@ private struct SecureFolderDetailView: View {
                 .padding(.top, 80)
                 .transition(contentTransition)
             } else {
-                LazyVGrid(columns: columns, spacing: 16) {
+                LazyVGrid(columns: DocumentCardLayout.columns(for: dynamicTypeSize), spacing: 16) {
                     ForEach(filteredDocuments) { document in
-                        SecureDocumentCard(document: document, access: access)
-                            .onTapGesture { handleTap(document) }
-                            .onLongPressGesture(minimumDuration: 0.35) { beginSelection(document) }
+                        SecureDocumentCard(
+                            document: document,
+                            access: access,
+                            isSelectionMode: isSelectionMode,
+                            isSelected: isSelectionMode && selectedDocumentIDs.contains(document.id)
+                        )
+                            .onDocumentPress(
+                                tap: { handleTap(document) },
+                                hold: { beginSelection(document) }
+                            )
                             .accessibilityAddTraits(.isButton)
                             .documentHeroSource(
                                 id: document.id,
@@ -257,60 +263,19 @@ private struct SecureFolderDetailView: View {
             }
         }
         .appGroupedScreenBackground()
+        .moveConfirmation($moveConfirmation, library: library)
         .animation(contentAnimation, value: isLoading)
         .animation(contentAnimation, value: errorMessage)
         .animation(contentAnimation, value: documents.map(\.id))
-        .navigationTitle(isSelectionMode ? "\(selectedDocumentIDs.count) Selected" : folder.name)
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: "Search document titles")
         .toolbar {
             if isSelectionMode {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Cancel", action: endSelection)
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(selectedDocumentIDs.count == documents.count ? "Deselect All" : "Select All") {
-                        if selectedDocumentIDs.count == documents.count {
-                            endSelection()
-                        } else {
-                            selectedDocumentIDs = Set(documents.map(\.id))
-                        }
-                    }
-                }
-            } else {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Menu {
-                        Button("Vault Transfer & Backup", systemImage: "lock.shield") {
-                            isPresentingChildFlow = true
-                            showsRecovery = true
-                        }
-                        Button("Scan into Folder", systemImage: "document.viewfinder") {
-                            requestProFeature(.secureFolder) { openScanner() }
-                        }
-                        Button("Import Photos", systemImage: "photo.on.rectangle") {
-                            requestProFeature(.secureFolder) { isPhotoImporterPresented = true }
-                        }
-                        Button("Add Existing Documents", systemImage: "doc.badge.plus") {
-                            requestProFeature(.secureFolder) { showsAddDocuments = true }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-                    .accessibilityLabel("Secure Folder Actions")
-                }
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if isSelectionMode {
-                LibrarySelectionBar(
-                    selectionCount: selectedDocumentIDs.count,
-                    isDeleting: isDeleting,
-                    isMoving: isMoving,
-                    moveAction: { showsMove = true },
-                    deleteAction: { showsDelete = true }
+                SelectionActionBar(
+                    isDisabled: selectedDocumentIDs.isEmpty || isDeleting || isMoving,
+                    move: {
+                        moveRequest = MoveRequest(documents: documents.filter { selectedDocumentIDs.contains($0.id) })
+                    },
+                    delete: { showsDelete = true }
                 )
-                .padding(.horizontal, 20)
-                .padding(.bottom, 24)
             }
         }
         .overlay {
@@ -332,6 +297,13 @@ private struct SecureFolderDetailView: View {
                 .background(.regularMaterial)
             }
         }
+        .pageNavigationBar(
+            folder.name,
+            backTitle: library.selectedSection.rawValue,
+            menu: folderMenu,
+            selection: isSelectionMode ? barSelection : nil
+        )
+        .pageSearch(text: $query, prompt: "Search document titles", isHidden: isSelectionMode)
         .task(id: access.sessionID) { await loadDocuments() }
         .fullScreenCover(item: $selectedDocument, onDismiss: {
             isPresentingChildFlow = false
@@ -353,16 +325,13 @@ private struct SecureFolderDetailView: View {
                 library.activeError = LibraryError(message: error.localizedDescription)
             }
         )
-        .sheet(isPresented: $showsMove) {
-            FolderPickerSheet(
-                folders: library.allFolders.map(\.folder),
-                commonFolderID: folder.id,
-                hasCommonFolder: true,
-                isMoving: isMoving,
-                onCreateFolder: { name in
-                    await library.createFolder(name: name) ? nil : library.consumeActiveErrorMessage()
-                },
-                onMove: moveSelection
+        .sheet(item: $moveRequest) { request in
+            MoveDocumentsSheet(
+                documents: request.documents,
+                folders: library.allFolders,
+                validateName: { library.folderNameValidationMessage($0) },
+                createFolder: { await library.createFolderForMove(name: $0) },
+                move: { await moveDocuments(request, to: $0) }
             )
             .proPaywallHost(store: proStore)
         }
@@ -421,15 +390,37 @@ private struct SecureFolderDetailView: View {
         .onDisappear { query = "" }
     }
 
+    private var barSelection: BarSelection {
+        BarSelection(
+            title: "\(selectedDocumentIDs.count) Selected",
+            allSelected: selectedDocumentIDs.count == documents.count,
+            toggleAll: toggleSelectAll,
+            close: endSelection
+        )
+    }
+
+    private var folderMenu: PageMenu {
+        PageMenu(accessibilityLabel: "Secure Folder Actions", groups: [[
+            .init(title: "Vault Transfer & Backup", systemImage: "lock.shield") {
+                isPresentingChildFlow = true
+                showsRecovery = true
+            },
+            .init(title: "Scan into Folder", systemImage: "document.viewfinder") {
+                requestProFeature(.secureFolder) { openScanner() }
+            },
+            .init(title: "Import Photos", systemImage: "photo.on.rectangle") {
+                requestProFeature(.secureFolder) { isPhotoImporterPresented = true }
+            },
+            .init(title: "Add Existing Documents", systemImage: "doc.badge.plus") {
+                requestProFeature(.secureFolder) { showsAddDocuments = true }
+            }
+        ]])
+    }
+
     private var filteredDocuments: [ScannedDocument] {
         let normalized = LibraryTextNormalizer.normalize(query)
         guard !normalized.isEmpty else { return documents }
         return documents.filter { LibraryTextNormalizer.normalize($0.title).contains(normalized) }
-    }
-
-    private var columns: [GridItem] {
-        let count = dynamicTypeSize.isAccessibilitySize ? 1 : 2
-        return Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top), count: count)
     }
 
     private var contentAnimation: Animation? {
@@ -479,28 +470,30 @@ private struct SecureFolderDetailView: View {
         Haptics.selectionChanged()
     }
 
+    private func toggleSelectAll() {
+        if selectedDocumentIDs.count == documents.count {
+            endSelection()
+        } else {
+            selectedDocumentIDs = Set(documents.map(\.id))
+        }
+    }
+
     private func endSelection() {
         selectedDocumentIDs.removeAll()
         isSelectionMode = false
     }
 
-    private func moveSelection(to destinationID: UUID?) {
-        let ids = selectedDocumentIDs
-        Task {
-            isMoving = true
-            let success = await library.moveSecureDocuments(
-                ids: ids,
-                from: folder.id,
-                to: destinationID,
-                access: access
-            )
-            isMoving = false
-            if success {
-                showsMove = false
-                endSelection()
-                await loadDocuments()
-            }
+    private func moveDocuments(_ request: MoveRequest, to destinationID: UUID?) async -> MoveOutcome {
+        isMoving = true
+        defer { isMoving = false }
+        guard await library.moveSecureDocuments(ids: request.ids, from: folder.id, to: destinationID, access: access) else {
+            return library.consumeActiveErrorMessage().map(MoveOutcome.failed) ?? .cancelled
         }
+        moveRequest = nil
+        moveConfirmation = MoveConfirmation(documents: request.documents, destination: library.folder(id: destinationID))
+        endSelection()
+        await loadDocuments()
+        return .moved
     }
 
     private func deleteSelection() {
@@ -578,6 +571,8 @@ private struct SecureFolderDetailView: View {
 private struct SecureDocumentCard: View {
     let document: ScannedDocument
     let access: VaultAccess
+    let isSelectionMode: Bool
+    let isSelected: Bool
 
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @EnvironmentObject private var library: DocumentLibrary
@@ -619,10 +614,20 @@ private struct SecureDocumentCard: View {
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color(uiColor: .separator).opacity(0.22), lineWidth: 1)
+                .strokeBorder(
+                    isSelected ? Color.accentColor : Color(uiColor: .separator).opacity(0.22),
+                    lineWidth: isSelected ? 2 : 1
+                )
+        }
+        .overlay(alignment: .topTrailing) {
+            if isSelectionMode {
+                DocumentSelectionBadge(isSelected: isSelected)
+                    .padding(18)
+            }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(document.title), secure document")
+        .accessibilityValue(isSelectionMode ? (isSelected ? "Selected" : "Not selected") : "")
     }
 
     private func loadImage(size: CGSize) async {

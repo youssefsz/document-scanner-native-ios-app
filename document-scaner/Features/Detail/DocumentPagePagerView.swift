@@ -116,6 +116,10 @@ final class DocumentPagePagingView: UIView, UIScrollViewDelegate {
         scrollView.alwaysBounceVertical = true
         scrollView.backgroundColor = .black
         scrollView.contentInsetAdjustmentBehavior = .never
+        if #available(iOS 26.0, *) {
+            scrollView.topEdgeEffect.style = .soft
+            scrollView.bottomEdgeEffect.style = .soft
+        }
 
         addSubview(scrollView)
 

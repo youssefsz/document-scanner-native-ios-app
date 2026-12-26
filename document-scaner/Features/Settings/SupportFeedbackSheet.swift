@@ -62,6 +62,7 @@ struct SupportFeedbackSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .appSheetGlassTint()
             .navigationTitle("Support & Feedback")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -128,28 +128,6 @@ struct DocumentCardSkeleton: View {
     }
 }
 
-struct LibraryLoadingSkeletonView: View {
-    let cardWidth: CGFloat
-    let spacing: CGFloat
-
-    var body: some View {
-        VStack(spacing: spacing) {
-            ForEach(0..<3, id: \.self) { _ in
-                HStack(alignment: .top, spacing: spacing) {
-                    DocumentCardSkeleton()
-                        .frame(width: cardWidth, height: DocumentCardLayout.totalCardHeight)
-
-                    DocumentCardSkeleton()
-                        .frame(width: cardWidth, height: DocumentCardLayout.totalCardHeight)
-                }
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 20)
-        .padding(.bottom, 140)
-    }
-}
-
 struct DocumentPreviewSkeleton: View {
     var body: some View {
         ZStack {

@@ -86,6 +86,7 @@ struct DocumentExportSheet: View {
                     }
                 }
             }
+            .appSheetGlassTint()
             .navigationTitle("Share PDF")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
